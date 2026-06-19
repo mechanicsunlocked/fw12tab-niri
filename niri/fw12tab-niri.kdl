@@ -1,0 +1,17 @@
+// fw12tab-niri — niri config reference.
+//
+// niri's KDL config has no `source`/include directive, so `fw12tab-niri setup`
+// appends the spawn-at-startup lines below (between managed markers) to your
+// ~/.config/niri/config.kdl. The keybinds must be added INSIDE your existing
+// `binds { }` block by hand — they are shown here for copy/paste.
+
+// --- daemons (appended by `fw12tab-niri setup`) ---
+spawn-at-startup "fw12tab-niri" "autorotate"
+spawn-at-startup "fw12tab-niri" "tablet-watch"
+spawn-at-startup "fw12tab-niri" "focus-watch"
+
+// --- keybinds (add inside your binds { } block) ---
+// binds {
+//     Mod+R       { spawn "fw12tab-niri" "rotate-toggle"; }   // toggle auto-rotation
+//     Mod+Shift+K { spawn "fw12tab-niri" "kbd-toggle"; }      // manual keyboard show/hide
+// }

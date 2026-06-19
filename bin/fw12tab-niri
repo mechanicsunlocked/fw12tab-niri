@@ -1,0 +1,242 @@
+#!/bin/bash
+# fw12tab-niri — KDE-style tablet mode for the Framework Laptop 12 on niri.
+#
+#   autorotate     Event-driven auto-rotation daemon (spawn-at-startup) — ~0% idle CPU
+#   tablet-watch   SW_TABLET_MODE watcher (spawn-at-startup): runs the keyboard +
+#                  rotation gate. Enter tablet -> start keyboard, apply rotation.
+#                  Leave tablet  -> kill keyboard, reset to landscape.
+#   focus-watch    Force-show the keyboard for terminals (spawn-at-startup), which
+#                  don't speak text-input-v3 and so never auto-pop on their own.
+#   rotate-toggle  Toggle auto-rotation on/off (bind to e.g. Mod+R)
+#   kbd-toggle     Manually show/hide the keyboard (optional convenience bind)
+#   setup          Wire up ~/.config/niri/config.kdl (run once, as your user)
+#   doctor         Print diagnostics
+#
+# The on-screen keyboard is squeekboard: an input-method-v2 client, so it auto-
+# shows when you tap a text field and auto-hides on blur. We only run it in
+# tablet mode, so no keyboard can ever appear in laptop mode. Terminals don't
+# implement text-input, so focus-watch force-shows the keyboard for them via
+# squeekboard's DBus SetVisible.
+#
+# Tunables (env): FW12TAB_TERMINALS (space-separated app_ids), FW12TAB_DEBUG=1.
+set -u
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fw12tab-niri"
+STATE_FILE="${FW12TAB_STATE:-$CONFIG_DIR/rotation-enabled}"   # rotation master switch
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+ORIENT_CACHE="$RUN/fw12tab-niri-orientation"
+TABLET_FLAG="$RUN/fw12tab-niri-tablet"                        # 1 = in tablet mode
+TABLET_BIN="${FW12TAB_TABLET_BIN:-/usr/lib/fw12tab-niri/tabletmode}"
+
+# Window app_ids treated as terminals (no text-input-v3 -> need a force-show).
+TERMINALS="${FW12TAB_TERMINALS:-Alacritty alacritty foot footclient kitty org.wezfurlong.wezterm com.mitchellh.ghostty ghostty xterm UXTerm konsole org.kde.konsole st wezterm-gui}"
+
+# squeekboard DBus (force-show hook for terminals).
+OSK_BUS=sm.puri.OSK0
+OSK_PATH=/sm/puri/OSK0
+
+_dbg()    { [ "${FW12TAB_DEBUG:-0}" = 1 ] && printf '[fw12tab-niri %s] %s\n' "$(date +%T)" "$*" >&2; return 0; }
+_notify() { command -v notify-send >/dev/null 2>&1 && notify-send -i input-tablet "fw12tab-niri" "$1"; return 0; }
+_have()   { command -v "$1" >/dev/null 2>&1; }
+
+# --- rotation ---------------------------------------------------------------
+# niri output transforms (counter-clockwise) match the wl_output transform enum,
+# so the mapping is the same one Hyprland used. If rotation comes out reversed
+# on your unit (panel mounting differs), swap 90 and 270 below.
+_transform() { case "$1" in
+    normal)    echo normal ;;
+    left-up)   echo 90 ;;
+    bottom-up) echo 180 ;;
+    right-up)  echo 270 ;;
+    *)         echo "" ;;
+  esac; }
+
+_panel() {  # internal panel (eDP*), else the first output
+  niri msg --json outputs 2>/dev/null \
+    | jq -r 'to_entries | map(.value.name)
+             | ((map(select(test("eDP"))) | first) // .[0]) // empty' 2>/dev/null
+}
+
+_set_transform() {  # $1 = niri transform name. niri maps touch to the output
+  local p; p=$(_panel); [ -n "$p" ] || { _dbg "no output"; return 0; }
+  niri msg output "$p" transform "$1" >/dev/null 2>&1   # transform automatically.
+}
+_reset_rotation() { _dbg "reset to landscape"; _set_transform normal; }
+
+_enabled()     { [ "$(cat "$STATE_FILE" 2>/dev/null || echo 1)" != 0 ]; }
+_tablet_mode() { [ "$(cat "$TABLET_FLAG" 2>/dev/null)" = 1 ]; }
+
+_apply() {  # $1 = orientation token from monitor-sensor
+  printf '%s' "$1" > "$ORIENT_CACHE" 2>/dev/null
+  _enabled || return 0
+  _tablet_mode || return 0          # rotate ONLY in tablet mode (like GNOME/KDE)
+  local t; t=$(_transform "$1"); [ -n "$t" ] || { _dbg "unknown orientation '$1'"; return 0; }
+  _dbg "apply $1 -> transform $t"; _set_transform "$t"
+}
+
+cmd_autorotate() {
+  _have monitor-sensor || { echo "fw12tab-niri: iio-sensor-proxy (monitor-sensor) missing" >&2; exit 1; }
+  printf normal > "$ORIENT_CACHE" 2>/dev/null
+  local line o
+  while :; do                        # reconnect if monitor-sensor dies (proxy restart)
+    while IFS= read -r line; do
+      case "$line" in
+        *"orientation changed: "*) o=${line##*orientation changed: } ;;
+        *"(orientation: "*)        o=${line##*(orientation: } ;;
+        *) continue ;;
+      esac
+      o=${o%%[, )]*}                  # keep only the orientation token
+      _apply "$o"
+    done < <(stdbuf -oL monitor-sensor 2>/dev/null)
+    _dbg "monitor-sensor exited; retrying"; sleep 2
+  done
+}
+
+cmd_rotate_toggle() {
+  mkdir -p "$CONFIG_DIR"
+  local s; s=$(cat "$STATE_FILE" 2>/dev/null); [[ "$s" =~ ^[01]$ ]] || s=1
+  if [ "$s" = 1 ]; then echo 0 > "$STATE_FILE"; _notify "Auto-rotation disabled"; _reset_rotation
+  else echo 1 > "$STATE_FILE"; _notify "Auto-rotation enabled"; _apply "$(cat "$ORIENT_CACHE" 2>/dev/null || echo normal)"; fi
+}
+
+# --- keyboard (squeekboard) -------------------------------------------------
+_kbd_running() { pgrep -x squeekboard >/dev/null 2>&1; }
+_kbd_start()   { _kbd_running || { _have squeekboard || { _notify "squeekboard not installed"; return 1; }; setsid -f squeekboard >/dev/null 2>&1; }; }
+_kbd_stop()    { _kbd_force 0; pkill -x squeekboard 2>/dev/null; return 0; }
+_kbd_force()   { busctl --user call "$OSK_BUS" "$OSK_PATH" "$OSK_BUS" SetVisible b "$1" >/dev/null 2>&1; }
+
+cmd_kbd_toggle() {  # optional manual override
+  _tablet_mode || { _notify "Keyboard only in tablet mode"; return 0; }
+  _kbd_start
+  local v; v=$(busctl --user get-property "$OSK_BUS" "$OSK_PATH" "$OSK_BUS" Visible 2>/dev/null | awk '{print $2}')
+  [ "$v" = true ] && _kbd_force false || _kbd_force true
+}
+
+# --- tablet-mode watcher (SW_TABLET_MODE switch) ----------------------------
+cmd_tablet_watch() {
+  [ -x "$TABLET_BIN" ] || { echo "fw12tab-niri: tablet reader missing: $TABLET_BIN" >&2; exit 1; }
+  _dbg "watching SW_TABLET_MODE via $TABLET_BIN"
+  printf 0 > "$TABLET_FLAG" 2>/dev/null; _kbd_stop      # start clean from laptop mode
+  while :; do                                            # reconnect on device hotplug/resume
+    while IFS= read -r st; do
+      case "$st" in
+        1) _dbg "tablet"
+           printf 1 > "$TABLET_FLAG" 2>/dev/null         # open the rotation gate first
+           _kbd_start
+           _apply "$(cat "$ORIENT_CACHE" 2>/dev/null || echo normal)" ;;   # catch up to tilt
+        0) _dbg "laptop"
+           printf 0 > "$TABLET_FLAG" 2>/dev/null
+           _reset_rotation; _kbd_stop ;;                 # no keyboard in laptop mode
+      esac
+    done < <("$TABLET_BIN" 2>/dev/null)
+    _dbg "tablet reader exited; retrying"; sleep 2
+  done
+}
+
+# --- terminal focus-watch ---------------------------------------------------
+# squeekboard auto-shows for text-input-v3 apps (search/text fields). Terminals
+# don't implement it, so force-show the keyboard while a terminal is focused.
+_is_terminal() { local a; for a in $TERMINALS; do [ "$a" = "$1" ] && return 0; done; return 1; }
+
+cmd_focus_watch() {
+  _have niri || { echo "fw12tab-niri: niri not found" >&2; exit 1; }
+  _have jq   || { echo "fw12tab-niri: jq required" >&2; exit 1; }
+  declare -A APPID                                       # window id -> app_id
+  local tag a b last=""                                 # last "id:decision" we acted on
+  while :; do
+    while IFS=$'\t' read -r tag a b; do
+      case "$tag" in
+        W) APPID[$a]="$b" ;;                             # window opened/changed
+        C) unset 'APPID[$a]' 2>/dev/null ;;             # window closed
+        F) # focus changed to window id $a — niri re-emits the focused window on
+           # every title change, so only act when the (id, decision) actually changes.
+           local decision
+           if ! _tablet_mode; then decision=off
+           elif _is_terminal "${APPID[$a]:-}"; then decision=term
+           else decision=other; fi
+           [ "$a:$decision" = "$last" ] && continue
+           last="$a:$decision"
+           _kbd_running || continue
+           case "$decision" in
+             off)   _dbg "not tablet mode -> hide";                       _kbd_force false ;;
+             term)  _dbg "terminal focused (${APPID[$a]}) -> force-show";  _kbd_force true ;;
+             other) _dbg "non-terminal focused (${APPID[$a]:-none}) -> release"; _kbd_force false ;;
+           esac ;;
+      esac
+    done < <(niri msg --json event-stream 2>/dev/null | jq --unbuffered -rc '
+        if has("WindowsChanged") then
+          (.WindowsChanged.windows[] | "W\t\(.id)\t\(.app_id // "")",
+           (if .is_focused then "F\t\(.id)\t" else empty end))
+        elif has("WindowOpenedOrChanged") then
+          (.WindowOpenedOrChanged.window | "W\t\(.id)\t\(.app_id // "")",
+           (if .is_focused then "F\t\(.id)\t" else empty end))
+        elif has("WindowClosed") then "C\t\(.WindowClosed.id)\t"
+        elif has("WindowFocusChanged") then "F\t\(.WindowFocusChanged.id // "none")\t"
+        else empty end' 2>/dev/null)
+    _dbg "event-stream exited; retrying"; sleep 2
+  done
+}
+
+# --- setup / doctor ---------------------------------------------------------
+MARK_BEGIN="# >>> fw12tab-niri >>>"
+MARK_END="# <<< fw12tab-niri <<<"
+
+cmd_setup() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.kdl"
+  mkdir -p "$CONFIG_DIR" "$(dirname "$cfg")"; [ -f "$STATE_FILE" ] || echo 1 > "$STATE_FILE"
+  [ -f "$cfg" ] || touch "$cfg"
+  if grep -qF "$MARK_BEGIN" "$cfg"; then
+    echo "Already wired up in $cfg (remove the fw12tab-niri block to re-run)."
+  else
+    cat >> "$cfg" <<EOF
+
+$MARK_BEGIN  (managed block — edit between the markers)
+spawn-at-startup "fw12tab-niri" "autorotate"
+spawn-at-startup "fw12tab-niri" "tablet-watch"
+spawn-at-startup "fw12tab-niri" "focus-watch"
+$MARK_END
+EOF
+    echo "Added spawn-at-startup lines to $cfg"
+  fi
+  echo
+  echo "Optional keybinds — add inside your existing binds { } block in $cfg:"
+  echo '    Mod+R       { spawn "fw12tab-niri" "rotate-toggle"; }'
+  echo '    Mod+Shift+K { spawn "fw12tab-niri" "kbd-toggle"; }'
+  echo
+  echo "Then reload niri (Mod+Shift+Slash shows binds; spawn-at-startup runs on next login"
+  echo "or start now with:  fw12tab-niri tablet-watch &  fw12tab-niri autorotate &  fw12tab-niri focus-watch &)"
+}
+
+cmd_doctor() {
+  local rc=0 b mon
+  echo "fw12tab-niri doctor"
+  for b in niri jq monitor-sensor squeekboard busctl notify-send; do
+    if _have "$b"; then echo "  [ok] $b"; else echo "  [MISSING] $b"; rc=1; fi
+  done
+  [ -x "$TABLET_BIN" ] && echo "  [ok] tablet switch reader: $TABLET_BIN" \
+                       || { echo "  [MISSING] $TABLET_BIN (build via install.sh / makepkg)"; rc=1; }
+  mon=$(_panel); echo "  panel output: ${mon:-?}"
+  echo "  rotation: $(_enabled && echo enabled || echo disabled) (acts only in tablet mode)"
+  echo "  mode: $(_tablet_mode && echo tablet || echo laptop); orientation: $(cat "$ORIENT_CACHE" 2>/dev/null || echo n/a)"
+  pgrep -f "fw12tab-niri autorotate"  >/dev/null 2>&1 && echo "  [ok] autorotate running"  || echo "  [--] autorotate not running"
+  pgrep -f "fw12tab-niri tablet-watch">/dev/null 2>&1 && echo "  [ok] tablet-watch running" || echo "  [--] tablet-watch not running"
+  pgrep -f "fw12tab-niri focus-watch" >/dev/null 2>&1 && echo "  [ok] focus-watch running"  || echo "  [--] focus-watch not running"
+  _kbd_running && echo "  [ok] squeekboard running" || echo "  [--] squeekboard not running (normal in laptop mode)"
+  grep -qF "$MARK_BEGIN" "${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.kdl" 2>/dev/null \
+    && echo "  [ok] niri config wired up" || echo "  [--] not wired up (run: fw12tab-niri setup)"
+  id -nG | tr ' ' '\n' | grep -qx input && echo "  [ok] user in 'input' group" \
+    || { echo "  [MISSING] add yourself to 'input' (sudo usermod -aG input \$USER; re-login)"; rc=1; }
+  return $rc
+}
+
+case "${1:-}" in
+  autorotate)    cmd_autorotate ;;
+  tablet-watch)  cmd_tablet_watch ;;
+  focus-watch)   cmd_focus_watch ;;
+  rotate-toggle) cmd_rotate_toggle ;;
+  kbd-toggle)    cmd_kbd_toggle ;;
+  setup)         cmd_setup ;;
+  doctor)        cmd_doctor ;;
+  ""|-h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "fw12tab-niri: unknown command '$1'" >&2; exit 1 ;;
+esac

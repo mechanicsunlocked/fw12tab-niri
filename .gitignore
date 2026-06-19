@@ -1,0 +1,8 @@
+# build artifacts
+/lib/tabletmode
+*.o
+# makepkg
+/src/
+/pkg/
+*.pkg.tar.*
+*.tar.gz
